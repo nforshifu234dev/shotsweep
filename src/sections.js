@@ -1,3 +1,4 @@
+import { maskOptions } from './mask.js';
 /**
  * Captures a page as a sequence of viewport-height screenshots.
  *
@@ -323,6 +324,7 @@ export async function captureSections(
       fullPage: false,
       animations: options.animations ?? 'allow',
       timeout: options.timeout,
+      ...maskOptions(page, options),
     });
 
     files.push(filePath);

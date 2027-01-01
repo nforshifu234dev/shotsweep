@@ -4,13 +4,16 @@ import os from 'node:os';
 import chalk from 'chalk';
 import { resolveTargets, outDirFor } from './inputs.js';
 import { buildContextOptions, installScopedHeaders } from './auth.js';
-import { launchBrowser } from './browser.js';
+import { launchBrowser, parseBrowserName } from './browser.js';
+import { maskOptions } from './mask.js';
+import { captureScrollFrames, normalizeScrollOptions } from './scrollframes.js';
 import { toArray } from './config.js';
 import { captureSections } from './sections.js';
 import { captureElement } from './element.js';
 import { autoScroll, settleImages } from './scroll.js';
-import { mergeManifests, readExistingManifest, toPosix, writeManifestAtomic } from './manifest.js';
+import { findCompletedJobs, jobKey, mergeManifests, readExistingManifest, toPosix, writeManifestAtomic } from './manifest.js';
 import { buildRunRecord, redactUrlCredentials, writeRunRecord } from './provenance.js';
+import { writeSiteManifests, writeSiteRunRecords } from './layout.js';
 import { zipOutput } from './zip.js';
 import { withRetries } from './retry.js';
 
@@ -190,8 +193,14 @@ async function navigate(page, url, opts, warnings, debug) {
  * @param {string} [opts.replaceOrigin] - Rewrite every resolved URL's origin to this.
  * @param {number} [opts.limit] - Only capture the first N resolved URLs (applied after --replace-origin, before viewport expansion).
  * @param {number} [opts.offset=0] - Skip the first N resolved URLs before applying `opts.limit`.
- * @param {boolean} [opts.resume] - Skip URL/viewport jobs that already have a successful (non-error) entry in `opts.out`'s existing `manifest.json`. Note: for `mode: 'sections'`, completeness is checked per URL/viewport, not per individual section file — see the note on `captureSections` for the known limitation this implies for interrupted section runs.
- * @param {string} [opts.mode='full'] - Capture mode: `'full'` for a single full-page screenshot, `'sections'` for viewport-height slices, or `'element'` for a single element cropped to its own bounding box (requires `opts.selector`).
+ * @param {boolean} [opts.resume] - Skip jobs (URL + mode + viewport + selector) whose latest attempt in `opts.out`'s existing `manifest.json` succeeded and whose screenshot files all still exist. Works for `full`, `sections` and `element` modes.
+ * @param {string} [opts.mode='full'] - Capture mode: `'full'` for a single full-page screenshot, `'sections'` for viewport-height slices, `'element'` for a single element cropped to its own bounding box (requires `opts.selector`), or `'scroll'` for a series of viewport frames at successive scroll positions, each captured once the page has stopped moving (for scroll-driven animation; see `opts.scrollStep` and friends).
+ * @param {string|number} [opts.scrollStep] - `mode: 'scroll'`: distance between frames, in pixels or as a percentage of the viewport height (default `'50%'`).
+ * @param {(string|number)[]} [opts.scrollStop] - `mode: 'scroll'`: explicit offsets (pixels, or `'N%'` of the scrollable range; `'100%'` is the very bottom) captured instead of an even grid.
+ * @param {'auto'|'native'|'wheel'} [opts.scrollMethod='auto'] - `mode: 'scroll'`: scroll with the page's real scroll position, or with mouse-wheel events for pages that hijack the wheel. `auto` uses wheel only when nothing scrolls natively.
+ * @param {number} [opts.maxFrames=60] - `mode: 'scroll'`: upper bound on frames per URL/viewport.
+ * @param {number} [opts.frameDelay=250] - `mode: 'scroll'`: minimum wait after each scroll, in ms.
+ * @param {number} [opts.settleTimeout=3000] - `mode: 'scroll'`: how long to wait for a frame to stop changing, in ms (0 disables the check).
  * @param {string} [opts.selector] - CSS selector identifying the element to capture. Required when `opts.mode === 'element'`; ignored otherwise.
  * @param {string[]} [opts.viewport] - Repeatable viewport specs/presets; defaults to `['desktop']` if empty.
  * @param {string} [opts.wait] - A fixed delay in ms, or a CSS selector, to wait for before capturing.
@@ -212,17 +221,21 @@ async function navigate(page, url, opts, warnings, debug) {
  * @param {boolean} [opts.ignoreHttpsErrors=false] - Accept invalid or self-signed TLS certificates (staging servers).
  * @param {boolean} [opts.headersAllOrigins=false] - Send `bearer`/`header` values to every origin the page contacts. By default they go only to the captured site (and its subdomains), never to third parties.
  * @param {boolean} [opts.freezeAnimations=false] - Fast-forward finite CSS animations and cancel infinite ones when taking screenshots, for steadier captures and diffs.
+ * @param {string} [opts.browser='chromium'] - Browser engine: `'chromium'`, `'firefox'` or `'webkit'` (the latter two need `npx playwright install <name>`).
+ * @param {string|string[]} [opts.mask] - CSS selector(s) of elements to paint over with a solid box in every screenshot (ads, timestamps, carousels), so volatile content doesn't cause false diffs.
+ * @param {string} [opts.maskColor] - CSS colour of the mask boxes (Playwright default is pink `#FF00FF`).
  * @param {boolean} [opts.zip] - Whether to bundle the output directory into a `.zip` when done.
  * @param {boolean} [opts.record=true] - Whether to write a `run-record.json` provenance snapshot (tool/browser/OS versions, redacted config, content-hashed artifacts) to `opts.out`. Pass `false` to skip it for throwaway/local runs.
  * @param {boolean} [opts.dryRun] - If true, resolve (and slice) targets and return them without capturing anything.
  * @param {(...args: unknown[]) => void} [opts.debug] - Optional debug logger function.
  * @param {(targets: string[]) => void} [opts.onResolved] - Callback fired once target URLs are resolved and `--limit`/`--offset` applied.
  * @param {(progress: { completed: number, total: number, url: string, viewport: string, ok: boolean }) => void} [opts.onProgress] - Callback fired after each URL/viewport job completes. `total` reflects the job count after any `--resume` skipping.
- * @returns {Promise<{ dryRun?: boolean, targets?: string[], manifest: object[], manifestPath: string|null, zipPath: string|null, recordPath?: string|null, durationMs?: number, total?: number }>}
+ * @returns {Promise<{ dryRun?: boolean, targets?: string[], manifest: object[], manifestPath: string|null, zipPath: string|null, recordPath?: string|null, durationMs?: number, total?: number, sites?: { site: string, manifestPath: string }[] }>}
  *   On a dry run: the resolved (and sliced) `targets` and an empty manifest. Otherwise: the
  *   merged manifest entries (previous run's entries plus this run's), the path `manifest.json` was written to, the zip
  *   path (if `opts.zip` was set), the path `run-record.json` was written to (`null` if `opts.record` was `false`), the total run duration in ms, and the total
- *   number of URL/viewport jobs actually run (after `--resume` skipping).
+ *   number of URL/viewport jobs actually run (after `--resume` skipping), and `sites`: the per-site folders that
+ *   each received their own `manifest.json` (and `run-record.json`) alongside the complete root manifest.
  * @throws {Error} If no URLs could be resolved from the given input.
  */
 export async function runCapture(opts) {
@@ -235,12 +248,15 @@ export async function runCapture(opts) {
       : () => {};
 
   const mode = opts.mode ?? 'full';
-  const validModes = ['full', 'sections', 'element'];
+  const validModes = ['full', 'sections', 'element', 'scroll'];
   if (!validModes.includes(mode)) {
     throw new Error(
       `Invalid --mode "${opts.mode}". Expected one of: ${validModes.join(', ')}.`,
     );
   }
+
+  const browserName = parseBrowserName(opts.browser);
+  opts.browser = browserName;
 
   if (mode === 'element' && !opts.selector) {
     throw new Error(
@@ -251,6 +267,9 @@ export async function runCapture(opts) {
   // Validate cheap, local things first so a typo fails in milliseconds
   // instead of after a sitemap download or a browser launch.
   const viewports = (toArray(opts.viewport).length ? toArray(opts.viewport) : ['desktop']).map(parseViewport);
+
+  // Validate the scroll options up front too, so a typo fails before any browser starts.
+  const scrollOptions = mode === 'scroll' ? normalizeScrollOptions(opts, viewports) : null;
 
   if (opts.limit !== undefined && opts.limit !== null && !(Number.isInteger(opts.limit) && opts.limit > 0)) {
     throw new Error(`Invalid --limit "${opts.limit}". Expected a positive integer.`);
@@ -313,28 +332,14 @@ export async function runCapture(opts) {
   const manifestPath = path.join(opts.out, 'manifest.json');
   const existing = await readExistingManifest(manifestPath, debug);
 
-  // build the set of already-completed url+viewport pairs
-  const completedSet = new Set();
+  // Jobs already completed in the existing manifest. A job is complete when
+  // its latest attempt succeeded and every file it wrote is still on disk
+  // (see findCompletedJobs) — this now covers `sections` and `element` jobs too.
+  let completedSet = new Set();
   if (opts.resume) {
-    if (mode === 'full') {
-      for (const entry of existing) {
-        // Only 'full' mode entries are trustworthy for resume — a sections job
-        // may have crashed partway through writing its slices, and a single
-        // successful entry can't currently prove all sections were written.
-        // Also require the screenshot to still exist: a manifest entry for a
-        // file the user has since deleted is not "already captured".
-        if (!entry.error && entry.mode === 'full' && entry.file) {
-          const stillThere = await fs.access(entry.file).then(() => true, () => false);
-          if (stillThere) completedSet.add(`${entry.url}::${entry.viewport}`);
-        }
-      }
-      debug(`--resume: ${completedSet.size} already-completed URL/viewport pair(s) found in existing manifest.`);
-    } else {
-      console.log(chalk.yellow(
-        `⚠ --resume with --mode ${mode}: completeness can't be verified yet, ` +
-        `so ${mode} jobs are always re-captured on resume (only full-page jobs are skipped).`
-      ));
-    }
+    const fileExists = (file) => fs.access(file).then(() => true, () => false);
+    completedSet = await findCompletedJobs(existing, fileExists);
+    debug(`--resume: ${completedSet.size} already-completed job(s) found in existing manifest.`);
   }
 
   const { contextOptions, cookies, scopedHeaders } = await buildContextOptions(opts);
@@ -344,7 +349,12 @@ export async function runCapture(opts) {
   // filter out already-completed jobs when --resume is set
   if (opts.resume && completedSet.size) {
     const beforeCount = jobs.length;
-    jobs = jobs.filter(({ url, viewport }) => !completedSet.has(`${url}::${viewport.width}x${viewport.height}`));
+    // Manifest entries store the credential-redacted URL, so compare on that.
+    jobs = jobs.filter(({ url, viewport }) => !completedSet.has(jobKey({
+      url: redactUrlCredentials(url), mode,
+      viewport: `${viewport.width}x${viewport.height}`,
+      selector: mode === 'element' ? opts.selector : undefined,
+    })));
     if (jobs.length !== beforeCount) {
       debug(`--resume: skipping ${beforeCount - jobs.length} already-completed job(s), ${jobs.length} remaining.`);
     }
@@ -354,7 +364,7 @@ export async function runCapture(opts) {
   let completed = 0;
   const startedAt = Date.now();
 
-  const browser = await launchBrowser();
+  const browser = await launchBrowser(browserName);
   const browserVersion = browser.version();
   const animations = opts.freezeAnimations ? 'disabled' : 'allow';
 
@@ -403,7 +413,10 @@ export async function runCapture(opts) {
         // or element mode) still give images a bounded chance to finish, and
         // cancel stalled ones so the screenshot call can't hang on them.
         let imageStats = null;
-        if (opts.scroll !== false && mode !== 'element') {
+        if (mode === 'scroll') {
+          // Scroll mode does its own settling per frame (and must not call
+          // window.stop() on images that are still lazy-loading as we scroll).
+        } else if (opts.scroll !== false && mode !== 'element') {
           imageStats = (await autoScroll(page, { debug: opts.debug, imageWaitMs: opts.imageWait }))?.images ?? null;
         } else {
           imageStats = await settleImages(page, { imageWaitMs: opts.imageWait }).catch(() => null);
@@ -418,6 +431,7 @@ export async function runCapture(opts) {
         }
 
         let files = [];
+        const frameMeta = new Map();
         if (mode === 'element') {
           files = await captureElement(
             page,
@@ -426,14 +440,30 @@ export async function runCapture(opts) {
             path,
             fs,
             opts.debug,
-            { timeout: opts.timeout, animations },
+            { timeout: opts.timeout, animations, mask: opts.mask, maskColor: opts.maskColor },
           );
+        } else if (mode === 'scroll') {
+          const scrolled = await captureScrollFrames(page, viewport, outDirPath, path, fs, opts.debug, {
+            ...scrollOptions, animations, timeout: opts.timeout, mask: opts.mask, maskColor: opts.maskColor,
+          });
+          files = scrolled.frames.map((frame) => frame.file);
+          for (const frame of scrolled.frames) {
+            frameMeta.set(frame.file, {
+              scrollY: frame.scrollY,
+              scrollMethod: scrolled.method,
+              ...(frame.settled ? {} : { settled: false }),
+            });
+          }
+          warnings.push(...scrolled.warnings);
         } else if (mode === 'sections') {
-          files = await captureSections(page, viewport, outDirPath, path, fs, opts.debug, { animations, timeout: opts.timeout });
+          files = await captureSections(page, viewport, outDirPath, path, fs, opts.debug, { animations, timeout: opts.timeout, mask: opts.mask, maskColor: opts.maskColor });
         } else {
           const fileName = `full-${viewport.width}x${viewport.height}.png`;
           const filePath = path.join(outDirPath, fileName);
-          await page.screenshot({ path: filePath, fullPage: true, animations, timeout: opts.timeout });
+          await page.screenshot({
+            path: filePath, fullPage: true, animations, timeout: opts.timeout,
+            ...maskOptions(page, { mask: opts.mask, maskColor: opts.maskColor }),
+          });
           files = [filePath];
 
           const height = await readPngHeight(filePath);
@@ -457,6 +487,7 @@ export async function runCapture(opts) {
             url: safeUrl, mode, viewport: viewportLabel,
             ...(mode === 'element' ? { selector: opts.selector } : {}),
             file: toPosix(filePath), sizeBytes: stat.size, timestamp: new Date().toISOString(),
+            ...(frameMeta.get(filePath) ?? {}),
             ...(warnings.length ? { warnings } : {}),
           };
         }));
@@ -491,7 +522,11 @@ export async function runCapture(opts) {
   const manifest = jobResults.flat();
   const durationMs = Date.now() - startedAt;
 
-  await writeManifestAtomic(manifestPath, mergeManifests(existing, manifest));
+  const merged = mergeManifests(existing, manifest);
+  await writeManifestAtomic(manifestPath, merged);
+  // Every site folder also gets its own manifest.json (see layout.js), so a
+  // folder carries the data describing it. The root manifest stays complete.
+  const sites = await writeSiteManifests(opts.out, merged);
 
   // Provenance record: a snapshot of the tool/browser/OS versions, the
   // resolved (secret-redacted) config, and content-hashed artifacts for
@@ -508,10 +543,14 @@ export async function runCapture(opts) {
       total,
     });
     recordPath = await writeRunRecord(opts.out, record);
+    await writeSiteRunRecords(opts.out, record, manifest);
   }
 
   let zipPath = null;
   if (opts.zip) zipPath = await zipOutput(opts.out);
 
-  return { manifest, manifestPath, zipPath, durationMs, total, recordPath };
+  return {
+    manifest, manifestPath, zipPath, durationMs, total, recordPath,
+    sites: sites.map(({ site, manifestPath: siteManifestPath }) => ({ site, manifestPath: siteManifestPath })),
+  };
 }

@@ -8,9 +8,11 @@ import ora from 'ora';
 import { runCapture } from './capture.js';
 import { recordLoginSession } from './auth.js';
 import { loadConfig, mergeOptions, findUnknownConfigKeys, toArray } from './config.js';
-import { launchBrowser } from './browser.js';
+import { launchBrowser, parseBrowserName } from './browser.js';
 import { buildAiDescription } from './describe.js';
-import { runDiff, normalizeThreshold, THRESHOLD_PRESETS } from './diff.js';
+import { parseScrollMethod, parseScrollStep, parseScrollStops } from './scrollframes.js';
+import { runDiff, normalizeThreshold, parseIgnoreRegion, THRESHOLD_PRESETS } from './diff.js';
+import { promoteBaseline } from './baseline.js';
 import { createDebugLogger } from './debug.js';
 import { zipOutput } from './zip.js';
 
@@ -146,7 +148,7 @@ function integerParser(flag, min) {
 }
 
 /**
- * Makes the repeatable options (`--viewport`, `--header`, `--cookie`)
+ * Makes the repeatable options (`--viewport`, `--header`, `--cookie`, `--mask`)
  * uniformly arrays, whether they came from repeated CLI flags or from a
  * config file that wrote a single string (`"viewport": "1440x900"`).
  *
@@ -159,6 +161,8 @@ function normalizeRepeatable(merged) {
     viewport: toArray(merged.viewport),
     header: toArray(merged.header),
     cookie: toArray(merged.cookie),
+    mask: toArray(merged.mask),
+    scrollStop: toArray(merged.scrollStop),
   };
 }
 
@@ -175,11 +179,28 @@ function printProblems(manifest) {
   for (const entry of manifest.filter((e) => e.error)) {
     console.log(chalk.red(`  ✗ ${entry.url} (${entry.viewport}): ${firstLine(entry.error)}`));
   }
-  for (const entry of manifest.filter((e) => e.warnings?.length)) {
-    for (const warning of entry.warnings) {
-      console.log(chalk.yellow(`  ⚠ ${entry.url} (${entry.viewport}): ${warning}`));
+  for (const { url, viewport, warning } of uniqueWarnings(manifest)) {
+    console.log(chalk.yellow(`  ⚠ ${url} (${viewport}): ${warning}`));
+  }
+}
+
+/**
+ * The distinct warnings in a manifest. A job that writes many files (sections,
+ * scroll frames) attaches the same job-level warning to every one of them;
+ * showing or counting it once per file would repeat it dozens of times.
+ *
+ * @param {object[]} manifest - This run's manifest entries.
+ * @returns {{ url: string, viewport: string, warning: string }[]} One row per distinct (page, viewport, warning).
+ */
+function uniqueWarnings(manifest) {
+  const seen = new Map();
+  for (const entry of manifest) {
+    for (const warning of entry.warnings ?? []) {
+      const key = `${entry.url}\u0000${entry.viewport}\u0000${warning}`;
+      if (!seen.has(key)) seen.set(key, { url: entry.url, viewport: entry.viewport, warning });
     }
   }
+  return [...seen.values()];
 }
 
 /**
@@ -215,6 +236,7 @@ function buildDiffSummary(summary) {
     `  Unchanged : ${summary.unchanged}`,
     `  Added     : ${summary.added}`,
     `  Removed   : ${summary.removed}`,
+    ...(summary.captureFailed ? [`  Capture failed : ${summary.captureFailed} (the new run could not capture the page)`] : []),
     ...(summary.errors ? [`  Errors    : ${summary.errors} (could not be compared)`] : []),
   ].join('\n');
 }
@@ -222,7 +244,7 @@ function buildDiffSummary(summary) {
 /**
  * Builds and runs the ShotSweep CLI program.
  *
- * Registers three subcommands:
+ * Registers four subcommands (`capture`, `login`, `diff` and `approve`):
  * - `capture`: resolves a set of target URLs (from a single URL, a file, a
  *   CSV, a sitemap, or a base URL + relative paths) and screenshots each one,
  *   optionally across multiple viewports, with support for auth (bearer
@@ -265,11 +287,51 @@ export function run(argv) {
       '--paths <file>',
       'JSON array or newline-delimited file of relative paths, used with --base',
     )
-    .option('--mode <mode>', 'full, sections, or element', 'full')
+    .option('--mode <mode>', 'full, sections, element, or scroll (a series of frames at successive scroll positions, for scroll-driven animation)', 'full')
     .option(
       '--selector <css>',
       'CSS selector of the single element to capture (required with --mode element, e.g. for capturing just a page\'s Hero)',
     )
+    .option(
+      '--scroll-step <px|%>',
+      'with --mode scroll: distance between frames, in pixels or as a percentage of the viewport height (default 50%)',
+      (value) => {
+        try {
+          parseScrollStep(value, 900);
+        } catch (err) {
+          throw new InvalidArgumentError(err.message);
+        }
+        return value;
+      },
+    )
+    .option(
+      '--scroll-stop <px|%>',
+      'with --mode scroll: repeatable explicit stop (pixels, or N% of the scrollable range; 100% is the very bottom) instead of an even step',
+      (value, previous) => {
+        try {
+          parseScrollStops([value], 100);
+        } catch (err) {
+          throw new InvalidArgumentError(err.message);
+        }
+        return previous.concat([value]);
+      },
+      [],
+    )
+    .option(
+      '--scroll-method <auto|native|wheel>',
+      'with --mode scroll: scroll via the real scroll position (native) or mouse-wheel events (wheel) for pages that hijack the wheel; auto uses wheel only when nothing scrolls natively',
+      (value) => {
+        try {
+          return parseScrollMethod(value);
+        } catch (err) {
+          throw new InvalidArgumentError(err.message);
+        }
+      },
+      'auto',
+    )
+    .option('--max-frames <n>', 'with --mode scroll: upper bound on frames per page and viewport (default 60)', integerParser('--max-frames', 1))
+    .option('--frame-delay <ms>', 'with --mode scroll: minimum wait after each scroll before checking the frame has settled (default 250)', integerParser('--frame-delay', 0))
+    .option('--settle-timeout <ms>', 'with --mode scroll: how long to wait for each frame to stop changing before keeping it anyway (default 3000; 0 disables the check)', integerParser('--settle-timeout', 0))
     .option(
       '--viewport <WxH>',
       'repeatable, e.g. --viewport 1440x900',
@@ -328,6 +390,25 @@ export function run(argv) {
     )
     .option('--limit <n>', 'only capture the first N resolved URLs', integerParser('--limit', 1))
     .option('--offset <n>', 'skip the first N resolved URLs before capturing', integerParser('--offset', 0), 0)
+    .option(
+      '--browser <name>',
+      'browser engine: chromium (default), firefox or webkit — firefox/webkit need `npx playwright install <name>` first',
+      (value) => {
+        try {
+          return parseBrowserName(value);
+        } catch (err) {
+          throw new InvalidArgumentError(err.message);
+        }
+      },
+      'chromium',
+    )
+    .option(
+      '--mask <css>',
+      'repeatable: paint over elements matching this selector (ads, timestamps, carousels) so volatile content cannot cause false diffs',
+      collect,
+      [],
+    )
+    .option('--mask-color <css>', 'colour of --mask boxes (default: Playwright\'s pink #FF00FF)')
     .option('--dark', 'emulate prefers-color-scheme: dark', false)
     .option('--out <dir>', 'output directory', './screenshots')
     .option('--session <file>', 'reuse a saved storageState session')
@@ -539,10 +620,10 @@ export function run(argv) {
             : undefined,
         });
 
-        const { manifest, manifestPath, zipPath, recordPath, durationMs, total } = result;
+        const { manifest, manifestPath, zipPath, recordPath, durationMs, total, sites = [] } = result;
         const successful = manifest.filter((entry) => !entry.error).length;
         const failed = manifest.filter((entry) => entry.error).length;
-        const warningCount = manifest.reduce((n, entry) => n + (entry.warnings?.length ?? 0), 0);
+        const warningCount = uniqueWarnings(manifest).length;
         const avgMs = total ? Math.round(durationMs / total) : 0;
 
         const duration = formatDuration(durationMs);
@@ -561,6 +642,7 @@ export function run(argv) {
             manifestPath,
             zipPath,
             recordPath,
+            sites: sites.map((s) => s.site),
             failures: manifest
               .filter((entry) => entry.error)
               .map(({ url, viewport, error }) => ({ url, viewport, error })),
@@ -581,6 +663,9 @@ export function run(argv) {
           console.log(chalk.dim(`Manifest: ${manifestPath}`));
           if (zipPath) console.log(chalk.dim(`Zip: ${zipPath}`));
           if (recordPath) console.log(chalk.dim(`Run record: ${recordPath}`));
+          if (sites.length) {
+            console.log(chalk.dim(`Site folders: ${sites.map((s) => s.site).join(', ')} (each has its own manifest.json${recordPath ? ' and run-record.json' : ''})`));
+          }
           if (merged.describe) {
             console.log('\n' + chalk.dim('--- AI description ---'));
             console.log(buildAiDescription(manifest, merged));
@@ -602,6 +687,20 @@ export function run(argv) {
     .option('--email <value>', 'email/username (or set SHOTSWEEP_EMAIL)')
     .option('--password <value>', 'password (or set SHOTSWEEP_PASSWORD)')
     .option('--session-out <file>', 'where to save the session', './auth.json')
+    .option('--success-selector <css>', 'element that only exists once logged in; the session is saved only if it appears')
+    .option('--success-timeout <ms>', 'how long to wait for --success-selector (default 10000)', integerParser('--success-timeout', 1))
+    .option(
+      '--browser <name>',
+      'browser engine: chromium (default), firefox or webkit',
+      (value) => {
+        try {
+          return parseBrowserName(value);
+        } catch (err) {
+          throw new InvalidArgumentError(err.message);
+        }
+      },
+      'chromium',
+    )
     /**
      * Action handler for `shotsweep login`.
      *
@@ -622,10 +721,16 @@ export function run(argv) {
      * @returns {Promise<void>}
      */
     .action(async (opts) => {
+      if (opts.password) {
+        console.error(chalk.yellow(
+          '⚠ --password is visible to other users via the process list and your shell history. ' +
+          'Prefer the SHOTSWEEP_PASSWORD environment variable.',
+        ));
+      }
       const spinner = ora('Logging in...').start();
       let browser;
       try {
-        browser = await launchBrowser();
+        browser = await launchBrowser(opts.browser);
         const savedTo = await recordLoginSession(browser, {
           loginUrl: opts.loginUrl,
           emailSelector: opts.emailSelector,
@@ -634,6 +739,13 @@ export function run(argv) {
           email: opts.email,
           password: opts.password,
           sessionOut: opts.sessionOut,
+          successSelector: opts.successSelector,
+          successTimeout: opts.successTimeout,
+          onWarning: (message) => {
+            spinner.stop();
+            console.error(chalk.yellow(`⚠ ${message}`));
+            spinner.start();
+          },
         });
         spinner.succeed(`Session saved to ${chalk.cyan(savedTo)}`);
       } catch (err) {
@@ -662,6 +774,37 @@ export function run(argv) {
       },
       THRESHOLD_PRESETS.default,
     )
+    .option(
+      '--pixel-threshold <0-1>',
+      'per-pixel colour sensitivity passed to pixelmatch (default 0.1; lower = stricter)',
+      (value) => {
+        const n = Number(value);
+        if (!(n >= 0 && n <= 1)) throw new InvalidArgumentError(`Invalid --pixel-threshold "${value}". Expected a number between 0 and 1.`);
+        return n;
+      },
+      0.1,
+    )
+    .option(
+      '--height-tolerance <px>',
+      'tolerate a page-height difference of up to N pixels (same width) by comparing the shared top region, instead of reporting a resize',
+      integerParser('--height-tolerance', 0),
+      0,
+    )
+    .option(
+      '--ignore <x,y,w,h>',
+      'repeatable: exclude a pixel region from comparison (e.g. a timestamp), as "x,y,width,height"',
+      (value, previous) => {
+        try {
+          parseIgnoreRegion(value);
+        } catch (err) {
+          throw new InvalidArgumentError(err.message);
+        }
+        return previous.concat([value]);
+      },
+      [],
+    )
+    .option('--fail-on-removed', 'fail when pages present in the old run are missing from the new one (default: reported, not failed)', false)
+    .option('--fail-on-added', 'fail when the new run contains pages that were not in the old one', false)
     .option('--zip', 'also bundle the diff output into a .zip when done', false)
     .option('--json', 'print the summary as JSON instead of colored output', false)
     .option(
@@ -685,6 +828,14 @@ Understanding --threshold:
     strict       preset — 0.01%, flags almost any difference (anti-aliasing included)
     default      preset — 0.1%, a reasonable starting point (this is also the default)
     loose        preset — 1%, tolerates minor rendering noise across machines/CI
+
+Dynamic content and false positives:
+  Mask volatile elements at capture time with  capture --mask ".ad, .timestamp",
+  or exclude pixel regions at diff time with  --ignore 0,0,1440,80  (repeatable).
+  Use --height-tolerance 40 to compare the shared top of pages whose height
+  drifts by a few pixels. A page whose capture failed in the new run always
+  fails the run. Pages missing from the new run are reported but pass, unless
+  you pass --fail-on-removed (and --fail-on-added for pages only in the new run).
 
 Examples:
   $ shotsweep diff old/manifest.json new/manifest.json --threshold loose
@@ -733,6 +884,11 @@ Examples:
 
         const { summary, reportPath, environment, decision } = await runDiff({
           oldManifest, newManifest, out: merged.out, threshold: merged.threshold,
+          pixelThreshold: merged.pixelThreshold,
+          heightTolerance: merged.heightTolerance,
+          ignore: toArray(merged.ignore),
+          failOnRemoved: !!merged.failOnRemoved,
+          failOnAdded: !!merged.failOnAdded,
         });
 
         const driftWarning =
@@ -767,6 +923,7 @@ Examples:
             `${chalk.green(summary.added + ' added')}, ` +
             `${chalk.red(summary.removed + ' removed')}` +
             (summary.sizeChanged ? `, ${chalk.magenta(summary.sizeChanged + ' resized')}` : '') +
+            (summary.captureFailed ? `, ${chalk.red(summary.captureFailed + ' capture-failed')}` : '') +
             (summary.errors ? `, ${chalk.red(summary.errors + ' could not be compared')}` : '')
           );
           console.log(chalk.dim(`Report: ${reportPath}`));
@@ -781,6 +938,48 @@ Examples:
       } catch (err) {
         if (merged.json) console.log(JSON.stringify({ error: err.message }));
         else if (spinner) spinner.fail(chalk.red(err.message));
+        else console.error(chalk.red(err.message));
+        process.exitCode = 1;
+      }
+    });
+
+  program
+    .command('approve')
+    .description('Promote a capture run to be the new baseline (after reviewing `diff` output)')
+    .argument('<manifest>', "path to the run's manifest.json to promote")
+    .requiredOption('--to <dir>', 'baseline folder to write into (created if needed)')
+    .option('--from-report <file>', 'only promote the pages this diff-report.json flagged as changed, resized or added')
+    .option('--dry-run', 'show what would be promoted without copying anything', false)
+    .option('--json', 'print the result as JSON', false)
+    /**
+     * Action handler for `shotsweep approve`.
+     *
+     * Copies the run's screenshots into the baseline folder, merges them into
+     * its `manifest.json`, and appends an audit entry to `approvals.json`.
+     *
+     * @param {string} manifest - Path to the run's `manifest.json`.
+     * @param {object} opts - Parsed Commander options.
+     * @returns {Promise<void>}
+     */
+    .action(async (manifest, opts) => {
+      try {
+        const result = await promoteBaseline({
+          manifest, to: opts.to, fromReport: opts.fromReport, dryRun: opts.dryRun,
+        });
+        if (opts.json) {
+          console.log(JSON.stringify({
+            dryRun: result.dryRun, promoted: result.promoted.length,
+            skipped: result.skipped, manifestPath: result.manifestPath,
+          }));
+        } else {
+          const verb = result.dryRun ? 'Would promote' : 'Promoted';
+          console.log(`${verb} ${chalk.green(result.promoted.length)} screenshot(s) to ${chalk.cyan(opts.to)}` +
+            (result.skipped ? chalk.dim(` (${result.skipped} left as they were)`) : ''));
+          if (!result.dryRun) console.log(chalk.dim(`Baseline manifest: ${result.manifestPath}`));
+        }
+        if (!result.promoted.length) process.exitCode = 1;
+      } catch (err) {
+        if (opts.json) console.log(JSON.stringify({ error: err.message }));
         else console.error(chalk.red(err.message));
         process.exitCode = 1;
       }

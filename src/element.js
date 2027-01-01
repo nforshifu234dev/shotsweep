@@ -1,3 +1,4 @@
+import { maskOptions } from './mask.js';
 /**
  * Captures a screenshot of a single element on the page, cropped tightly to
  * that element's rendered bounding box — instead of the full page or a
@@ -128,7 +129,7 @@ export async function captureElement(
     `element-${Math.round(box.width)}x${Math.round(box.height)}.png`;
   const filePath = path.join(outDirPath, fileName);
 
-  await locator.screenshot({ path: filePath, animations: options.animations ?? 'allow', timeout });
+  await locator.screenshot({ path: filePath, animations: options.animations ?? 'allow', timeout, ...maskOptions(page, options) });
 
   debug(`Wrote element screenshot: ${filePath}`);
 

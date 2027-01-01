@@ -1,0 +1,4 @@
+# Keep line endings consistent across Windows and Linux contributors/CI.
+* text=auto eol=lf
+*.png binary
+*.zip binary

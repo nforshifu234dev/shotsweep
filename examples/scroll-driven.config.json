@@ -1,0 +1,7 @@
+{
+  "mode": "scroll",
+  "viewport": ["1440x900"],
+  "scrollStep": "50%",
+  "scrollMethod": "auto",
+  "out": "./baseline"
+}

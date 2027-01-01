@@ -40,3 +40,20 @@ test('bearer and headers are scoped, not set context-wide, unless headersAllOrig
 test('a missing --session file fails with a clear message', async () => {
   await assert.rejects(() => buildContextOptions({ session: '/nope/missing.json' }), /File not found for --session/);
 });
+test('isSameSite never sends credentials to a parent/shared hosting domain', () => {
+  // These are public-suffix-style shared domains owned by someone else.
+  assert.equal(isSameSite('https://app.myproj.vercel.app/', 'https://vercel.app/x'), false);
+  assert.equal(isSameSite('https://me.github.io/', 'https://github.io/x'), false);
+  assert.equal(isSameSite('https://app.example.com/', 'https://example.com/x'), false);
+  // Siblings and look-alikes stay out.
+  assert.equal(isSameSite('https://a.example.com/', 'https://b.example.com/x'), false);
+  assert.equal(isSameSite('https://example.com/', 'https://evilexample.com/x'), false);
+});
+
+test('isSameSite still allows subdomains, the www twin (both directions), and exact hosts', () => {
+  assert.equal(isSameSite('https://example.com/', 'https://api.example.com/x'), true);
+  assert.equal(isSameSite('https://example.com/', 'https://a.b.example.com/x'), true);
+  assert.equal(isSameSite('https://www.example.com/', 'https://example.com/x'), true);
+  assert.equal(isSameSite('https://example.com/', 'https://www.example.com/x'), true);
+  assert.equal(isSameSite('http://localhost:3000/', 'http://localhost:3000/api'), true);
+});
