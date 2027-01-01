@@ -2,6 +2,13 @@
 
 All notable changes to the NFSFU234 ShotSweep Library will be documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and adheres to Semantic Versioning.
 
+## [1.4.0](https://github.com/nforshifu234dev/shotsweep/compare/v1.3.0...v1.4.0) (2027-01-01)
+
+
+### Features
+
+* scroll capture, per-site metadata, approve command and stricter diff ([#12](https://github.com/nforshifu234dev/shotsweep/issues/12)) ([e384719](https://github.com/nforshifu234dev/shotsweep/commit/e384719e87a2da99a02b86153690d16afe710403))
+
 ## [1.3.0](https://github.com/nforshifu234dev/shotsweep/compare/v1.2.0...v1.3.0) (2026-10-04)
 
 
