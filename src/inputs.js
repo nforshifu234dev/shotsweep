@@ -384,9 +384,24 @@ export async function resolveTargets(opts) {
  * @returns {string} The directory path screenshots for this URL should be written to.
  */
 export function outDirFor(baseOut, url) {
+  return path.join(baseOut, siteDirNameFor(url), slugForUrl(url));
+}
+
+/**
+ * The name of the per-site folder a URL's screenshots live in: `<hostname>`,
+ * or `<hostname>_<port>` when the URL has an explicit port (so
+ * `localhost:3000` and `localhost:4000` never share a folder).
+ *
+ * Shared by {@link outDirFor} and the per-site manifest writer so the two can
+ * never disagree about which folder a page belongs to.
+ *
+ * @param {string} url - An absolute URL.
+ * @returns {string} The site folder name (a single path segment).
+ * @throws {TypeError} If `url` isn't a valid absolute URL.
+ */
+export function siteDirNameFor(url) {
   const u = new URL(url);
-  const hostDir = u.port ? `${u.hostname}_${u.port}` : u.hostname || 'local-file';
-  return path.join(baseOut, hostDir, slugForUrl(url));
+  return u.port ? `${u.hostname}_${u.port}` : u.hostname || 'local-file';
 }
 
 /**

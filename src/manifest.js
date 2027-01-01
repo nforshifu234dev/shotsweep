@@ -113,3 +113,41 @@ export async function writeManifestAtomic(manifestPath, entries) {
     await fs.rm(tmpPath, { force: true });
   }
 }
+
+/**
+ * Works out which capture jobs in an existing manifest are genuinely
+ * complete, for `--resume`.
+ *
+ * A job (URL + mode + viewport + selector) counts as complete only when its
+ * most recent attempt succeeded *and* every screenshot file that attempt
+ * recorded still exists on disk. That makes `sections` jobs safe to resume
+ * (their slices are written together, so a job is all-or-nothing) and stops a
+ * newer failure from being masked by an older success.
+ *
+ * @param {object[]} entries - Entries from an existing manifest.
+ * @param {(file: string) => Promise<boolean>} fileExists - Async existence check.
+ * @returns {Promise<Set<string>>} Set of {@link jobKey} values for complete jobs.
+ */
+export async function findCompletedJobs(entries, fileExists) {
+  const byJob = new Map();
+  for (const entry of entries) {
+    const key = jobKey(entry);
+    if (!byJob.has(key)) byJob.set(key, []);
+    byJob.get(key).push(entry);
+  }
+
+  const complete = new Set();
+  for (const [key, group] of byJob) {
+    const time = (e) => Date.parse(e.timestamp ?? '') || 0;
+    const newestError = Math.max(0, ...group.filter((e) => e.error).map(time));
+    const successes = group.filter((e) => !e.error && e.file);
+    if (!successes.length) continue;
+    const newestSuccess = Math.max(...successes.map(time));
+    if (newestError >= newestSuccess && newestError > 0) continue;
+    // Only the newest attempt's files count (older slices may be stale).
+    const latest = successes.filter((e) => newestSuccess - time(e) < 60_000);
+    const exist = await Promise.all(latest.map((e) => fileExists(e.file)));
+    if (exist.every(Boolean)) complete.add(key);
+  }
+  return complete;
+}

@@ -290,7 +290,10 @@ shotsweep capture --url https://example.com --wait-until domcontentloaded --wait
 | `--freeze-animations` | Fast-forwards finite CSS animations and cancels infinite ones, for steadier screenshots and diffs. |
 | `--user-agent <string>` | Presents a normal browser User-Agent; some hosts stall or block `HeadlessChrome`. |
 | `--ignore-https-errors` | Accepts self-signed or invalid certificates (staging servers). |
-| `--headers-all-origins` | Sends `--bearer` / `--header` values to every origin. By default they go only to the captured site and its subdomains, never to third parties. |
+| `--headers-all-origins` | Sends `--bearer` / `--header` values to every origin. By default they go only to the captured site and its own subdomains (plus its `www.` twin), never to third parties or parent domains. |
+| `--browser <name>` | `chromium` (default), `firefox` or `webkit`. Only Chromium is downloaded on install; run `npx playwright install firefox` (or `webkit`) once first. The engine is recorded in `run-record.json`, and `diff` flags a baseline/current engine mismatch as environment drift. |
+| `--mask <css>` | Repeatable. Paints a solid box over every element matching the selector (ads, timestamps, carousels, cookie banners) so volatile content can't cause false diffs. Works in `full`, `sections` and `element` modes. |
+| `--mask-color <css>` | Colour of the mask boxes (default: Playwright's pink `#FF00FF`). |
 
 URLs are forgiving: `example.com` gets `https://` added (`http://` for
 localhost), and a pasted Markdown link such as `[x](https://x.com)` is
@@ -349,6 +352,75 @@ This is useful for:
 
 The output filename encodes the captured element's actual size, e.g.
 `element-1200x630.png`.
+
+## Scroll capture (scroll-driven animation)
+
+```bash
+shotsweep capture \
+  --url https://example.com \
+  --mode scroll \
+  --viewport 1440x900 \
+  --out baseline
+```
+
+For sites where the page *animates as you scroll* — pinned sections, GSAP
+ScrollTrigger scrubs, `animation-timeline: scroll()`, smooth-scroll libraries
+such as Lenis, wheel-hijacked "fullpage" layouts. A full-page screenshot can't
+capture these: it resizes the viewport instead of scrolling, so the animation
+never advances and `100vh` stages stretch.
+
+`--mode scroll` instead scrolls to a series of positions and takes one
+viewport-sized screenshot at each. Before each shot it waits for the frame to
+**stop moving**: the scroll position first (smooth-scroll libraries glide), then
+the pixels themselves (it re-screenshots until two consecutive shots are
+identical), which catches scrubbed tweens and lerped transforms that nothing
+announces. Two runs of the same page therefore produce the same frames, which is
+what makes a baseline usable.
+
+Frames are named after their scroll position, so `diff` compares the same
+moment of the animation every time, even if the number of frames changes:
+
+```text
+scroll-y000000-1440x900.png
+scroll-y000450-1440x900.png
+...
+scroll-end-1440x900.png        <- always the very bottom of the page
+```
+
+Each manifest entry also records `scrollY` and `scrollMethod`.
+
+| Option | What it does |
+| --- | --- |
+| `--scroll-step <px\|%>` | Distance between frames, in pixels or as a percentage of the viewport height. Default `50%`. Use a smaller step for fast animations. |
+| `--scroll-stop <px\|%>` | Repeatable. Capture exactly these offsets instead of an even grid. Pixels, or `N%` of the scrollable range; `100%` is the very bottom. Handy for pinning the moments that matter (`--scroll-stop 0 --scroll-stop 50% --scroll-stop 100%`). |
+| `--scroll-method <auto\|native\|wheel>` | `native` moves the real scroll position. `wheel` sends mouse-wheel events, for pages that hijack the wheel. `auto` (default) uses `wheel` only when nothing scrolls natively. |
+| `--max-frames <n>` | Upper bound on frames per page and viewport. Default `60`. A warning says so if the page needs more (the bottom would be missing). |
+| `--frame-delay <ms>` | Minimum wait after each scroll. Default `250`. |
+| `--settle-timeout <ms>` | How long to wait for a frame to stop changing before keeping it anyway. Default `3000`; `0` turns the check off. |
+
+Things worth knowing:
+
+* **Looping animations never settle** (a spinner, a video, a carousel). Those
+  frames are kept, flagged `"settled": false` in the manifest, and a warning
+  suggests `--freeze-animations` or `--mask <css>` for the moving element.
+* **If every frame comes out identical** on a page that does scroll, it is
+  probably driven by the wheel rather than the scroll position, and the run
+  says so: re-run with `--scroll-method wheel`.
+* **Wheel-driven pages have no measurable height**, so capture stops once the
+  content stops changing (two identical frames in a row are dropped), or at
+  `--max-frames`. Percent stops need a measurable range; use pixels there.
+* A preloader or intro animation is best handled with the existing `--wait`.
+* Re-running at a different step removes the old frames, so none are left
+  behind next to the new ones. `--resume` works as for the other modes.
+
+Make the baseline once, then compare any later run against it:
+
+```bash
+shotsweep capture --url https://example.com --mode scroll --out baseline
+shotsweep capture --url https://example.com --mode scroll --out current
+shotsweep diff baseline/manifest.json current/manifest.json
+shotsweep approve current/manifest.json --to baseline    # when the changes are wanted
+```
 
 ---
 
@@ -486,6 +558,77 @@ The report contains the machine-readable result of the comparison.
 
 ---
 
+# 🎭 Reducing False Positives
+
+Pixel diffs fail for boring reasons: a clock, a rotating banner, a page that is
+three pixels taller than last time. Four tools deal with that, from best to
+bluntest:
+
+```bash
+# 1. Don't capture it: cover volatile elements at capture time
+shotsweep capture --sitemap https://example.com/sitemap.xml \
+  --mask ".ad-slot" --mask "[data-testid=clock]" --mask-color "#000"
+
+# 2. Don't compare it: exclude pixel regions at diff time (repeatable)
+shotsweep diff old/manifest.json new/manifest.json --ignore 0,0,1440,80
+
+# 3. Tolerate small height drift: compare the shared top region
+shotsweep diff old/manifest.json new/manifest.json --height-tolerance 40
+
+# 4. Tune sensitivity: per-pixel colour sensitivity (default 0.1; lower = stricter)
+shotsweep diff old/manifest.json new/manifest.json --pixel-threshold 0.05
+```
+
+`--height-tolerance` only applies when the width is identical. Within the
+tolerance the shared top region is still compared pixel by pixel, so real
+changes are still caught; a larger height change is still reported as
+`size-changed`.
+
+`--ignore` regions can also live in `shotsweep.config.json` as objects, and be
+scoped to URLs containing some text:
+
+```json
+{ "diff": { "ignore": ["0,0,1440,80", { "x": 0, "y": 600, "width": 400, "height": 120, "url": "/pricing" }] } }
+```
+
+## What fails a diff
+
+A run **fails** (exit code 1) when any page is `changed`, `size-changed`,
+could not be compared, or **failed to capture in the new run**
+(`capture-failed`). A failed capture is never treated as a page that passed or
+as a page that quietly disappeared, even if an older screenshot of it exists
+in a merged manifest (the newest attempt decides). Pages that exist in only
+one run are reported but pass by default; use `--fail-on-removed` and/or
+`--fail-on-added` to make them fail too.
+
+---
+
+# ✅ Approving Changes (Baselines)
+
+When a diff shows changes you *want*, promote the new run to be the baseline:
+
+```bash
+# review first
+shotsweep diff baseline/manifest.json screenshots/manifest.json --out diff
+
+# approve everything in the new run
+shotsweep approve screenshots/manifest.json --to baseline
+
+# or approve only the pages the diff flagged (everything else keeps its baseline)
+shotsweep approve screenshots/manifest.json --to baseline --from-report diff/diff-report.json
+
+# preview without copying anything
+shotsweep approve screenshots/manifest.json --to baseline --dry-run
+```
+
+`approve` copies the screenshots, merges them into `baseline/manifest.json`,
+never promotes a page whose latest capture failed, and appends an audit entry
+(time, source run, file list with SHA-256 hashes) to `baseline/approvals.json`.
+Approving a whole run also adopts its `run-record.json`, so environment-drift
+checks compare against the environment the baseline was actually made in.
+
+---
+
 # 🎯 Why pixel comparison?
 
 ShotSweep intentionally uses direct pixel comparison.
@@ -572,8 +715,9 @@ By default, ShotSweep treats visual changes as a CI failure.
 | `changed`      | ❌ Fail           |
 | `size-changed` | ❌ Fail           |
 | `unchanged`    | ✅ Pass           |
-| `added`        | ✅ Pass, reported |
-| `removed`      | ✅ Pass, reported |
+| `added`        | ✅ Pass, reported (❌ with `--fail-on-added`) |
+| `removed`      | ✅ Pass, reported (❌ with `--fail-on-removed`) |
+| `capture-failed` | ❌ Fail (the new run could not capture the page) |
 
 This makes `shotsweep diff` usable as a pipeline gate.
 
@@ -669,6 +813,22 @@ Credentials can also be supplied through:
 SHOTSWEEP_EMAIL
 SHOTSWEEP_PASSWORD
 ```
+
+Prefer the environment variables: a `--password` flag is visible in the process
+list and your shell history, and ShotSweep warns when you use it.
+
+### Confirm the login actually worked
+
+Pass an element that only exists once you're logged in. The session is saved
+only if it appears, so a wrong password can't silently produce a session that
+screenshots the login page for every URL:
+
+```bash
+shotsweep login ... --success-selector "[data-testid=user-menu]" --success-timeout 15000
+```
+
+Without `--success-selector`, ShotSweep still warns when the password field is
+still visible on the same URL after submitting.
 
 ---
 
@@ -839,6 +999,36 @@ Each capture run produces a:
 ```text
 manifest.json
 ```
+
+and every site folder carries its own copy of the data describing it, while the
+root keeps the complete picture:
+
+```text
+screenshots/
+  manifest.json            <- every entry (what diff, --resume and approve read)
+  run-record.json          <- the run's full provenance
+  example.com/
+    manifest.json          <- only this site's entries, paths relative to this folder
+    run-record.json        <- this site's slice of the provenance (same browser/OS fingerprint)
+    home/full-1440x900.png
+  localhost_3000/
+    manifest.json
+    run-record.json
+    ...
+```
+
+A site folder is self-contained: copy or move it anywhere and its data goes with
+it, and it can be used on its own:
+
+```bash
+shotsweep diff old/example.com/manifest.json new/example.com/manifest.json
+shotsweep approve screenshots/example.com/manifest.json --to baseline   # lands under baseline/example.com/
+```
+
+Per-site files are rewritten from the merged root manifest on every run, so they
+never drift from it. A site whose every page failed still gets its folder, with
+the errors recorded. `--no-record` skips the `run-record.json` files but not the
+manifests.
 
 The manifest records information such as:
 

@@ -52,6 +52,10 @@ export function buildAiDescription(manifest, { out, mode }) {
       (e) => e.mode === 'sections',
     ).length;
 
+    const scrollCount = entries.filter(
+      (e) => e.mode === 'scroll',
+    ).length;
+
     const fullCount = entries.filter(
       (e) => e.mode === 'full',
     ).length;
@@ -67,6 +71,12 @@ export function buildAiDescription(manifest, { out, mode }) {
     if (elementCount) {
       details.push(
         `${elementCount} element screenshot${elementCount === 1 ? '' : 's'}`
+      );
+    }
+
+    if (scrollCount) {
+      details.push(
+        `${scrollCount} scroll frame${scrollCount === 1 ? '' : 's'}`
       );
     }
 

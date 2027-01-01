@@ -20,7 +20,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node --test --test-concurrency=2",
     "postinstall": "playwright install chromium || true"
   },
   "files": [

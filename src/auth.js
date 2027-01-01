@@ -18,6 +18,11 @@ import fs from 'node:fs/promises';
  * @param {string} [opts.email] - Email/username to fill in (falls back to `SHOTSWEEP_EMAIL`).
  * @param {string} [opts.password] - Password to fill in (falls back to `SHOTSWEEP_PASSWORD`).
  * @param {string} opts.sessionOut - File path to write the saved storage state to.
+ * @param {string} [opts.successSelector] - CSS selector that only exists once logged in. When given, the
+ *   session is saved only if it appears (within `successTimeout`); otherwise the login fails and nothing is written.
+ * @param {number} [opts.successTimeout=10000] - How long to wait for `successSelector`, in ms.
+ * @param {(message: string) => void} [opts.onWarning] - Called when the login *looks* unsuccessful
+ *   (the password field is still visible on the same URL) but no `successSelector` was given to prove it.
  * @returns {Promise<string>} The path the session was saved to (i.e. `opts.sessionOut`).
  * @throws {Error} If required selectors/URL are missing, or no credentials can be resolved.
  */
@@ -30,6 +35,9 @@ export async function recordLoginSession(browser, opts) {
     email,
     password,
     sessionOut,
+    successSelector,
+    successTimeout = 10000,
+    onWarning,
   } = opts;
 
   if (!loginUrl || !emailSelector || !passwordSelector || !submitSelector) {
@@ -52,12 +60,36 @@ export async function recordLoginSession(browser, opts) {
     // long-polling/websocket traffic, so wait for `load` and treat idle as best-effort.
     await page.goto(loginUrl, { waitUntil: 'load' });
     await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+    const urlBeforeSubmit = page.url();
     await page.fill(emailSelector, resolvedEmail);
     await page.fill(passwordSelector, resolvedPassword);
     await Promise.all([
       page.waitForLoadState('networkidle').catch(() => {}),
       page.click(submitSelector),
     ]);
+
+    if (successSelector) {
+      // Prove the login worked before writing a session that would otherwise
+      // silently capture the login page for every URL.
+      try {
+        await page.waitForSelector(successSelector, { state: 'attached', timeout: successTimeout });
+      } catch {
+        throw new Error(
+          `Login does not appear to have succeeded: "${successSelector}" never appeared within ${successTimeout}ms. ` +
+          'No session was saved. Check the credentials and selectors.',
+        );
+      }
+    } else {
+      const stillOnForm =
+        page.url() === urlBeforeSubmit &&
+        (await page.locator(passwordSelector).first().isVisible().catch(() => false));
+      if (stillOnForm) {
+        onWarning?.(
+          'The password field is still visible on the same URL after submitting, so the login may have failed. ' +
+          'Pass --success-selector <css> (an element that only exists when logged in) to make this a hard check.',
+        );
+      }
+    }
 
     await context.storageState({ path: sessionOut });
   } finally {
@@ -153,10 +185,14 @@ export async function buildContextOptions(opts) {
  * Decides whether a request URL belongs to the same site as the page being
  * captured, for the purpose of deciding whether credentials may be sent to it.
  *
- * Deliberately conservative: the port must match exactly, and the hostnames
- * must be equal or one must be a subdomain of the other (so `example.com`
- * and `www.example.com` — including after a redirect between them — share
- * credentials, but `127.0.0.1` and `localhost`, or two unrelated domains, do not).
+ * Deliberately conservative: the port must match exactly, and the request's
+ * hostname must be the target's hostname or one of its *subdomains*. The only
+ * parent-direction match allowed is the `www.` twin (`www.example.com` <->
+ * `example.com`, including after a redirect between them). Matching any
+ * parent domain would send tokens from `app.team.vercel.app` to `vercel.app`
+ * or from `me.github.io` to `github.io`, which are shared hosting domains
+ * owned by someone else. `127.0.0.1` vs `localhost`, siblings
+ * (`a.example.com` vs `b.example.com`) and unrelated domains never match.
  *
  * @param {string} targetUrl - The URL being captured.
  * @param {string} requestUrl - A request made by the page.
@@ -174,7 +210,9 @@ export function isSameSite(targetUrl, requestUrl) {
   if (target.port !== request.port) return false;
   const a = target.hostname;
   const b = request.hostname;
-  return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+  if (a === b) return true;
+  if (b.endsWith(`.${a}`)) return true; // request is a subdomain of the target
+  return a === `www.${b}` || b === `www.${a}`; // www twin only
 }
 
 /**

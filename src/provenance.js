@@ -188,7 +188,7 @@ export async function buildRunRecord({
     browser: {
       engine: 'playwright',
       playwrightVersion: getPlaywrightVersion(),
-      browserName: 'chromium',
+      browserName: opts.browser ?? 'chromium',
       browserVersion,
     },
     runtime: {
@@ -260,7 +260,8 @@ export async function loadRunRecordFor(manifestPath) {
 const DRIFT_CHECK_FIELDS = [
   { path: ['tool', 'version'], label: 'ShotSweep version' },
   { path: ['browser', 'playwrightVersion'], label: 'Playwright version' },
-  { path: ['browser', 'browserVersion'], label: 'Chromium version' },
+  { path: ['browser', 'browserName'], label: 'Browser engine' },
+  { path: ['browser', 'browserVersion'], label: null }, // label follows the engine, see compareEnvironments
   { path: ['runtime', 'node'], label: 'Node version' },
   { path: ['runtime', 'platform'], label: 'OS platform' },
   { path: ['runtime', 'arch'], label: 'CPU architecture' },
@@ -297,7 +298,11 @@ export function compareEnvironments(oldRecord, newRecord) {
 
   const drift = [];
 
-  for (const { path: fieldPath, label } of DRIFT_CHECK_FIELDS) {
+  const engine = String(getPath(newRecord, ['browser', 'browserName']) ?? 'chromium');
+  const engineLabel = engine.charAt(0).toUpperCase() + engine.slice(1);
+
+  for (const { path: fieldPath, label: fieldLabel } of DRIFT_CHECK_FIELDS) {
+    const label = fieldLabel ?? `${engineLabel} version`;
     const oldValue = getPath(oldRecord, fieldPath);
     const newValue = getPath(newRecord, fieldPath);
 
