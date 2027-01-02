@@ -20,9 +20,32 @@
 </p>
 
 <p align="center">
+  <a href="https://shotsweep.nforshifu234dev.com">Website</a> ·
+  <a href="https://shotsweep.nforshifu234dev.com/docs/quick-start">Quick start</a> ·
+  <a href="https://shotsweep.nforshifu234dev.com/docs/changelog">Changelog</a> ·
+  <a href="https://www.npmjs.com/package/@nfsfu234/shotsweep">npm</a> ·
+  <a href="https://github.com/nforshifu234dev/shotsweep/issues">Issues</a>
+</p>
+
+<p align="center">
   Built by <a href="https://iamnotshifu.com">IAMNOTSHIFU</a>,
   through <a href="https://nforshifu234dev.com">NFORSHIFU234 Dev</a> 🇳🇬
 </p>
+
+---
+
+## 🎆 New in 1.4: the Happy New Year release
+
+* 🎞️ **Scroll capture** (`--mode scroll`): frames taken only once the page has stopped moving,
+  for scroll-driven animation. [Details below](#scroll-capture-scroll-driven-animation).
+* ✅ **Baselines** (`shotsweep approve`): promote a reviewed run to be the new baseline.
+  [Details below](#-approving-changes-baselines).
+* 🎯 **A stricter diff**: a page that failed to capture in the new run now fails the diff instead
+  of slipping through. [Details below](#what-fails-a-diff).
+* 🎭 **Fewer false positives**: `--mask`, `--ignore`, `--height-tolerance` and `--pixel-threshold`.
+
+See the [changelog](https://shotsweep.nforshifu234dev.com/docs/changelog) and the
+[upgrade guide](https://shotsweep.nforshifu234dev.com/docs/upgrading).
 
 ---
 
@@ -83,9 +106,13 @@ ShotSweep can:
 * 🔀 Reuse production sitemaps against localhost or staging
 * 🖥️ Capture multiple viewport sizes
 * 📐 Capture full pages or viewport-height sections
+* 🎞️ Capture scroll-driven animation frame by frame
+* 🎭 Mask volatile elements so they can't cause false diffs
 * 🔐 Capture authenticated pages
 * 🔑 Reuse login sessions
 * 🆚 Compare two capture runs
+* ✅ Approve reviewed changes as the new baseline
+* 🧾 Record the browser and OS a run was made in, and flag drift
 * 📊 Produce machine-readable diff results
 * 🤖 Produce AI-ready run summaries
 * ⏸️ Resume large capture runs
@@ -115,7 +142,7 @@ If you see:
 
 ```text
 npm warn install-scripts 1 package had install scripts blocked
-npm warn install-scripts @nfsfu234/shotsweep@0.1.0
+npm warn install-scripts @nfsfu234/shotsweep@x.y.z
 ```
 
 Approve the installation script:
@@ -150,6 +177,7 @@ You should see:
 capture
 login
 diff
+approve
 ```
 
 ---
@@ -262,6 +290,15 @@ without maintaining separate URL lists.
 ---
 
 # 📸 Capture Modes
+
+| `--mode` | What you get |
+| --- | --- |
+| `full` | The whole page in one tall image |
+| `sections` | Viewport-height slices, top to bottom |
+| `element` | One element, cropped to its bounding box (needs `--selector`) |
+| `scroll` | One frame per scroll position, for scroll-driven animation |
+
+The sections below cover each mode, plus the flags that make captures of real-world pages reliable.
 
 ## Pages that reveal content on scroll, or never finish loading
 
@@ -1074,7 +1111,7 @@ A run-record contains:
 {
   "recordVersion": 1,
   "createdAt": "2026-09-22T08:00:00.000Z",
-  "tool": { "name": "@nfsfu234/shotsweep", "version": "1.2.0" },
+  "tool": { "name": "@nfsfu234/shotsweep", "version": "1.4.0" },
   "browser": {
     "engine": "playwright",
     "playwrightVersion": "1.48.0",
@@ -1344,13 +1381,26 @@ Full documentation:
 
 Useful starting points:
 
-* Quick Start
-* Capture
-* Authentication
-* Visual Comparison
-* Diffing Two Runs
-* CI/CD
-* Configuration
+* [Quick Start](https://shotsweep.nforshifu234dev.com/docs/quick-start)
+* [CLI reference](https://shotsweep.nforshifu234dev.com/docs/cli-reference)
+* [Capture](https://shotsweep.nforshifu234dev.com/docs/core-concepts/capture) and
+  [scroll capture](https://shotsweep.nforshifu234dev.com/docs/core-concepts/scroll-capture)
+* [Authentication](https://shotsweep.nforshifu234dev.com/docs/authentication/login-sessions)
+* [Baselines](https://shotsweep.nforshifu234dev.com/docs/visual-comparison/baselines) and
+  [diffing two runs](https://shotsweep.nforshifu234dev.com/docs/visual-comparison/diff)
+* [CI/CD](https://shotsweep.nforshifu234dev.com/docs/automation/ci-cd)
+* [Recipes](https://shotsweep.nforshifu234dev.com/docs/recipes) and
+  [troubleshooting](https://shotsweep.nforshifu234dev.com/docs/troubleshooting)
+
+Want to see it work first? The website has a **live demo** that takes a real browser screenshot.
+
+### Related repositories
+
+| Repo | What it is |
+| --- | --- |
+| [`shotsweep`](https://github.com/nforshifu234dev/shotsweep) | This repo: the CLI (`@nfsfu234/shotsweep` on [npm](https://www.npmjs.com/package/@nfsfu234/shotsweep)) |
+| [`shotsweep-docs`](https://github.com/nforshifu234dev/shotsweep-docs) | The website and documentation |
+| [`shotsweep-capture`](https://github.com/nforshifu234dev/shotsweep-capture) | The browser worker behind the website's live demo |
 
 ---
 
@@ -1370,7 +1420,9 @@ You can contribute through:
 * visual regression improvements
 * browser/capture improvements
 
-Before opening a pull request, see: [CONTRIBUTING.md](CONTRIBUTING.md)
+Before opening a pull request, see: [CONTRIBUTING.md](CONTRIBUTING.md). Pull request titles follow
+[Conventional Commits](https://www.conventionalcommits.org) (`feat:`, `fix:`, `docs:` ...) because
+releases are automated.
 
 Issues and discussions are also welcome.
 
@@ -1408,11 +1460,12 @@ React onboarding tours and product walkthroughs.
 
 CLI-based website capture and visual regression testing.
 
-[https://shotsweep.nforshifu234dev.com](https://shotsweep.nforshifu234dev.com)
+[https://shotsweep.nforshifu234dev.com](https://shotsweep.nforshifu234dev.com) ·
+[npm](https://www.npmjs.com/package/@nfsfu234/shotsweep)
 
 ### WishIT
 
-A product for preserving wishes and memories digitally.
+An emotional technology platform for creating, sharing, and preserving meaningful moments.
 
 [https://wish-it.app](https://wish-it.app)
 
