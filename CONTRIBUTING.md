@@ -88,6 +88,9 @@ A rough map of `src/`, based on what each module is responsible for:
 | `retry.js` | Generic retry helper used for page navigation. |
 | `zip.js` | Bundles an output directory into a `.zip`. |
 
+The table lists the main modules; run `ls src` for the complete, current list
+(scroll capture, baselines/approve and masking live alongside these).
+
 If you're adding a new input source, auth mechanism, or output format, this
 table should tell you which file it belongs in. If it doesn't fit cleanly
 anywhere, that's worth flagging in your PR description so we can talk about
@@ -106,9 +109,17 @@ where it should live.
 3. **Keep commits focused.** Prefer several small, reviewable commits over one
    giant one. Commit messages should explain *why*, not just *what*, when the
    reasoning isn't obvious from the diff.
-4. **Update docs alongside code.** If you add or change a flag, update the
+4. **Use Conventional Commit titles.** Releases are automated (see
+   [Release Process](#release-process)), so the PR title becomes the changelog
+   entry: `feat: ...` for a new feature, `fix: ...` for a bug fix, and
+   `docs:`, `test:`, `chore:`, `refactor:` for everything else. Put
+   `feat!:` or a `BREAKING CHANGE:` footer on anything that breaks existing
+   behavior.
+5. **Update docs alongside code.** If you add or change a flag, update the
    README's options table and, if relevant, add or update an example config
-   in `examples/`.
+   in `examples/`. The documentation site has its own repo,
+   [`shotsweep-docs`](https://github.com/nforshifu234dev/shotsweep-docs); user-facing
+   changes usually need a matching page there.
 
 ---
 
@@ -147,8 +158,11 @@ ShotSweep uses Node's built-in test runner. Run the suite with:
 npm test
 ```
 
-This runs `node --test test/`, so any new test files should live under
-`test/` and use `node:test`/`node:assert` (no extra test framework needed).
+This runs Node's built-in test runner over `test/`, so any new test files should
+live under `test/` and use `node:test`/`node:assert` (no extra test framework
+needed). Several tests launch a real browser, so the suite takes a little
+while; if a test fails only when the whole suite runs, run that file on its own
+(`node --test test/<file>.test.js`) and mention both results in your PR.
 
 For changes that are hard to unit test in isolation (real browser capture,
 sitemap fetching, diffing real screenshots), please also do a manual smoke
@@ -170,9 +184,9 @@ shows the resolved targets is usually enough to demonstrate it works.
 1. Make sure your branch is up to date with `main` and resolves cleanly.
 2. Confirm `npm install` and a basic `capture --dry-run` still work from a
    clean checkout.
-3. Update the README / example configs / CHANGELOG if your change affects
-   user-facing behavior.
-4. Open the PR against `main` with:
+3. Update the README and example configs if your change affects user-facing
+   behavior. Don't edit `CHANGELOG.md` by hand; it is generated at release time.
+4. Open the PR against `main` with a Conventional Commit title and:
    - A short description of **what** changed and **why**.
    - Any relevant issue number (`Closes #123`).
    - The manual smoke-test commands/output if automated tests don't cover it.
@@ -224,11 +238,24 @@ If you add one:
 
 ## Release Process
 
-*(Maintainers only.)* Versioning follows semver. Please don't bump the
-version in `package.json` yourself — maintainers handle releases and
-changelog entries when merging.
+*(Maintainers only.)* Versioning follows semver and releases are automated with
+[release-please](https://github.com/googleapis/release-please):
+
+1. Merge PRs to `main` with Conventional Commit titles (`feat:`, `fix:`, ...).
+   Squash-merge, so the PR title is the commit.
+2. release-please opens a **release PR** that bumps the version and updates
+   `CHANGELOG.md` from those commits.
+3. Merging the release PR creates the tag and GitHub release, and the
+   "Publish to npm" workflow publishes the package.
+
+Please don't bump the version in `package.json` or edit `CHANGELOG.md` yourself.
 
 ---
+
+Related repositories: [`shotsweep-docs`](https://github.com/nforshifu234dev/shotsweep-docs)
+(the documentation site) and
+[`shotsweep-capture`](https://github.com/nforshifu234dev/shotsweep-capture)
+(the browser worker behind the live demo).
 
 Questions not covered here? Open an issue — it probably means this doc should
 be updated too.
